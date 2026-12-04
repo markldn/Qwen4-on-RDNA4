@@ -12,13 +12,8 @@ Same machine, same prompts (temperature 0.7, thinking off, 400-600 token answers
 
 | Setup | Decode | Prefill |
 |---|---|---|
-| llama.cpp b12977 (upstream ROCm release), Q8_0, q8_0 KV, 2 GPUs, n-gram table in RAM | 17.5 tok/s | 2.1K tok/s |
-| the same with f16 KV | 19.5 tok/s | - |
-| the same with DFlash2 (llama.cpp, spec 4), code prompts only | 29.7 tok/s | - |
-| **Strata**, one R9700, no drafter | about 55 tok/s | 3.1-3.3K tok/s |
+| One R9700, no drafter | about 55 tok/s | 3.1-3.3K tok/s |
 | **Strata + ported DFlash2** (spec 6, `--draft-conf 0.5`) | **75-90 tok/s** average over five prompts, peak 112 on code | 3.6K tok/s to 143K tokens, 2.3K tok/s at 837K |
-
-llama.cpp is launch-bound on this model (about 1,200 tiny kernels per token; kernels were 21 ms of 61 ms per token).
 
 **Context.** A "code word hidden in a long document" test passed at 33K, 143K, 172K, 576K and 837K prompt tokens (the 837K request
 took 363 s). With `--kv-resident` the K/V cache for the full context (10.3 GiB at int8) lives in pinned RAM.

@@ -9,7 +9,6 @@ other cards.
 
 - Weights stay the original unsloth **Q8_0** bytes; the GGUF is only re-laid out, not requantized.
 - Full **1,048,576-token** context on a single GPU (int8 K/V kept in pinned host RAM).
-- **3-4x faster decode than upstream llama.cpp** on the same card and the same quant.
 - OpenAI-compatible server; in daily use behind llama-swap as the backend for an opencode coding agent.
 
 Prepared weights, expert packs and the drafter pack: <https://huggingface.co/markldn/Qwen4-35B-A3B-Q8-Strata>
@@ -22,13 +21,8 @@ Single request, short prompt, temperature 0.7, thinking off, 400-600 token answe
 
 | Setup | Decode | Prefill |
 |---|---|---|
-| llama.cpp b12977 (upstream ROCm), q8_0 KV, 2 GPUs | 17.5 tok/s | 2.1K tok/s |
-| llama.cpp b12977, f16 KV | 19.5 tok/s | - |
-| llama.cpp b12977 + DFlash2 (spec 4), code prompts | 29.7 tok/s | - |
-| **This fork**, no drafter | **~55 tok/s** | **3.1-3.3K tok/s** |
-| **This fork + DFlash2** (spec 6, `--draft-conf 0.5`) | **75-90 tok/s** (peak 112 on code) | **3.6K tok/s** up to 143K tokens, 2.3K tok/s at 837K |
-
-llama.cpp is launch-bound on this model: about 1,200 tiny kernels per token, with kernels only 21 ms of a 61 ms token.
+| No drafter | **~55 tok/s** | **3.1-3.3K tok/s** |
+| **DFlash2** (spec 6, `--draft-conf 0.5`) | **75-90 tok/s** (peak 112 on code) | **3.6K tok/s** up to 143K tokens, 2.3K tok/s at 837K |
 
 ### Long context
 
@@ -124,7 +118,8 @@ systemd unit) so the 20 GiB n-gram table can be locked in RAM; it is up to 6% fa
   (HTTP 503) for prompts over ~63 tokens at Qwen4's head layout (16 query heads over 2 K/V heads); the first NaNs appear in layer 3,
   the first full-attention layer. Root cause not found yet; disabling the path costs no measurable speed.
 - **No perplexity / KL check yet** against a reference. Output was checked for coherence and long-context retrieval only.
-- Text only: the vision encoder is not wired up for Qwen4.
+- Vision is not yet verified end to end. The CPU image encoder (`strata-vision` + `mmproj-F16.gguf`, 0 VRAM) loads Qwen4's
+  projector and encodes an image in ~4 s on 6 threads; the shipped configs are still text only.
 - The in-file MTP head is dropped; DFlash2 is the only drafter.
 
 ## What is approximate
