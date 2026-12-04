@@ -107,8 +107,11 @@ def main():
                          "base that already ranks every pair, where --base alone cannot change the order")
     ap.add_argument("--out", default=str(ROOT / "data" / "expert-profile.bin"))
     ap.add_argument("--n-expert", type=int, default=N_EXPERT, help="experts per layer (default 512)")
+    ap.add_argument("--n-layer", type=int, default=N_LAYER,
+                    help="layers (default 48, Flash-Next; Qwen4-35B-A3B has 40 with 256 experts)")
     a = ap.parse_args()
 
+    globals()["N_LAYER"] = a.n_layer     # the helpers read the module-level count
     ne = a.n_expert
     freq = defaultdict(int)
     for t in a.traces:

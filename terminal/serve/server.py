@@ -3814,12 +3814,15 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     backend, archs = drafting.hardware_for(cfg.get("backend"))   # #5109: the config's engine family, not an idle card of another vendor
     parallel_n = cfg.get("parallel")
     binary = engine_binary(exe, cfg) if exe else None
+    args_before_drafting = list(args)
     decision = drafting.apply(shaped, klass=drafting.card_class(archs) if archs else drafting_card_class(), data_dir=drafting.data_dir_of(args), backend=backend, archs=archs,
                               vram_mib=drafting_vram_mib(cfg, backend, archs),
                               slots=parallel_n if isinstance(parallel_n, int) and not isinstance(parallel_n, bool) else 0,
                               engine=binary,
                               stages=len(gpu_list(cfg)) if layer_split_of(cfg) else 1)
     args = shaped["args"]
+    if cfg.get("verbatim_draft_args") is True:   # a hand-written config for a model the drafting policy does not know (Qwen4-35B-A3B): its --draft flags stay as written
+        args = args_before_drafting
     if announce:
         drafting.remember_note(decision.note)
         if decision.note:

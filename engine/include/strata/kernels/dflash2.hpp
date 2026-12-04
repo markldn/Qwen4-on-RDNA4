@@ -6,14 +6,25 @@
 // the given stream, allocate nothing and are graph-capturable.  Layouts are row-major f32 unless noted.
 #pragma once
 
+#include "strata/core/geometry.hpp"
+
 #include <cstddef>
 #include <cstdint>
 
 namespace strata::kernels {
 
 constexpr int kDf2Rows = 8;            ///< block rows (the anchor + 7 masks) and the most context rows one update takes
-constexpr int kDf2Kv = 8;              ///< K/V heads
-constexpr int kDf2Gqa = 4;             ///< query heads per K/V head
+// The drafter's shape follows the target the engine is built for: Flash-Next's drafter (hidden 2560, 32 query / 8 K/V heads, inter 7680) or
+// Qwen4-35B-A3B's (hidden 2048, 16 / 2, inter 6144; the q4_lite geometry).  The pack's cfg lines are checked against these at load.
+constexpr bool kDf2Qwen4 = strata::core::kCompiledGeometry.n_embd == 2048;
+constexpr int kDf2Hidden = kDf2Qwen4 ? 2048 : 2560;
+constexpr int kDf2Heads = kDf2Qwen4 ? 16 : 32;              ///< query heads
+constexpr int kDf2Inter = kDf2Qwen4 ? 6144 : 7680;
+constexpr int kDf2Kv = kDf2Qwen4 ? 2 : 8;                   ///< K/V heads
+constexpr int kDf2ConvN = kDf2Hidden / 4;                    ///< the conv kernel projections' rows: 4 taps x (hidden / 16 per conv group)
+constexpr int kDf2Gqa = kDf2Heads / kDf2Kv;                 ///< query heads per K/V head (4 or 8)
+constexpr int kDf2Groups = kDf2Heads / 4;                   ///< attention tile groups: a tile is 4 query heads x 8 rows = 32 queries sharing one K/V head
+static_assert(kDf2Gqa % 4 == 0, "the DFlash2 attention tiles take 4 query heads of one K/V head at a time");
 constexpr int kDf2Hd = 128;            ///< head dim
 constexpr int kDf2Chunk = 128;         ///< keys per attention block
 constexpr int kDf2MaxChunks = 17;      ///< ceil((2047 context keys + 8 block keys) / kDf2Chunk)
