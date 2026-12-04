@@ -9,6 +9,7 @@ other cards.
 
 - Weights stay the original unsloth **Q8_0** bytes; the GGUF is only re-laid out, not requantized.
 - Full **1,048,576-token** context on a single GPU (int8 K/V kept in pinned host RAM).
+- **Image input** through a CPU vision encoder (Qwen4's `mmproj-F16.gguf`, 0 MiB VRAM, ~4 s per image on 6 threads).
 - OpenAI-compatible server; in daily use behind llama-swap as the backend for an opencode coding agent.
 
 Prepared weights, expert packs and the drafter pack: <https://huggingface.co/markldn/Qwen4-35B-A3B-Q8-Strata>
@@ -91,6 +92,14 @@ python terminal/tools/dflash2_pack.py model.safetensors config.json qwen4-35b-a3
 
 The n-gram table stays in the original second shard and is passed with `--ple-gguf`.
 
+**Optional: image input.** Build the CPU vision encoder and point the config's `"vision"` section at Qwen4's `mmproj-F16.gguf`
+(from the unsloth repo); `4-slots-256k.json` shows it. It needs no VRAM, so all 32 GB stay for the model.
+
+```sh
+cmake -B build-vision -S terminal/tools/vision -DCMAKE_BUILD_TYPE=Release
+cmake --build build-vision -j
+```
+
 ### 3. Run
 
 Example configs (edit the paths) are in [`docs/examples/qwen4-35b-a3b/`](docs/examples/qwen4-35b-a3b/):
@@ -98,7 +107,7 @@ Example configs (edit the paths) are in [`docs/examples/qwen4-35b-a3b/`](docs/ex
 | Config | Use |
 |---|---|
 | `single-1m-dflash2.json` | one user, 1M context, DFlash2 - fastest single stream |
-| `4-slots-256k.json` | four concurrent 256K slots - agents / several clients (add `STRATA_BATCH_DF2=0`) |
+| `4-slots-256k.json` | four concurrent 256K slots + image input - agents / several clients (add `STRATA_BATCH_DF2=0`) |
 | `single-128k-no-drafter.json` | baseline, no drafter |
 
 ```sh
@@ -118,8 +127,6 @@ systemd unit) so the 20 GiB n-gram table can be locked in RAM; it is up to 6% fa
   (HTTP 503) for prompts over ~63 tokens at Qwen4's head layout (16 query heads over 2 K/V heads); the first NaNs appear in layer 3,
   the first full-attention layer. Root cause not found yet; disabling the path costs no measurable speed.
 - **No perplexity / KL check yet** against a reference. Output was checked for coherence and long-context retrieval only.
-- Vision is not yet verified end to end. The CPU image encoder (`strata-vision` + `mmproj-F16.gguf`, 0 VRAM) loads Qwen4's
-  projector and encodes an image in ~4 s on 6 threads; the shipped configs are still text only.
 - The in-file MTP head is dropped; DFlash2 is the only drafter.
 
 ## What is approximate

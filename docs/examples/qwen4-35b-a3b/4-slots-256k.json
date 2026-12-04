@@ -32,7 +32,8 @@
   "--mtp-draft-vocab",
   "/path/to/models/strata-data/dflash2/draft_vocab.bin",
   "--draft-conf",
-  "0.5"
+  "0.5",
+  "--vision"
  ],
  "cwd": "/path/to/Strata/terminal",
  "tokenizer": "/path/to/models/strata-pack-q4lite-q8/tokenizer",
@@ -44,5 +45,13 @@
  "port": 8091,
  "backend": "hip",
  "verbatim_draft_args": true,
- "parallel": 4
+ "parallel": 4,
+ "vision": {
+  "exe": "/path/to/Strata/build-vision/bin/strata-vision",
+  "mmproj": "/path/to/Qwen4-35B-A3B-GGUF/mmproj-F16.gguf",
+  "model": "/path/to/qwen4-35b-a3b-q8-flashnext-layout.gguf",
+  "gpu": false,
+  "max_tokens": 300,
+  "threads": 6
+ }
 }
