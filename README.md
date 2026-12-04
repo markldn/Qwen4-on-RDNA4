@@ -1,149 +1,155 @@
-<div align="center">
+# Qwen4-on-RDNA4
 
-<h1>Looped Qwen3.8-Flash-Next — Strata Fork + vLLM Plugin</h1>
+**Qwen4-35B-A3B (Q8_0) at 75-90 tok/s with a 1M-token context on one AMD Radeon AI PRO R9700.**
 
-<p>
-  <strong>First public trained recurrent-depth adapter for frozen <code>Qwen3.8-Flash-Next</code> (<code>125B-A6B</code> MoE + <code>51.2B</code> PLE)</strong><br/>
-  <code>268 MB</code> FP32 overlay (<code>70.2M</code> params = <code>0.056%</code> of base) · Zero base-weight edits · Switchable depth <code>T = 1 / 2 / 3</code> at runtime
-</p>
+A fork of the [Strata](https://github.com/Niko1221/Strata) MoE inference engine, ported to run Qwen4-35B-A3B on AMD RDNA4
+(gfx1201) under ROCm, with the DFlash2 speculative drafter and up to four concurrent 256K-token slots. Everything in this README
+was measured on one machine: **Radeon AI PRO R9700 (32 GB), 123 GB RAM, ROCm 7.2.4, Linux 6.17**. Nothing here has been tried on
+other cards.
 
-<p>
-  <a href="https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next"><img src="https://img.shields.io/badge/HuggingFace-Adapter%20%2B%2064k%20Evals-FFD21E?logo=huggingface&logoColor=000" alt="HuggingFace Model"></a>
-  <a href="https://huggingface.co/alesha-pro/Qwen3.8-Flash-Next-abliterated-GSQ-RCO-Strata-GGUF"><img src="https://img.shields.io/badge/HuggingFace-Uncensored%20GSQ--RCO%20Kit-FF6B35?logo=huggingface&logoColor=fff" alt="Uncensored GSQ-RCO Kit"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-0ab887" alt="MIT license"></a>
-</p>
+- Weights stay the original unsloth **Q8_0** bytes; the GGUF is only re-laid out, not requantized.
+- Full **1,048,576-token** context on a single GPU (int8 K/V kept in pinned host RAM).
+- **3-4x faster decode than upstream llama.cpp** on the same card and the same quant.
+- OpenAI-compatible server; in daily use behind llama-swap as the backend for an opencode coding agent.
 
-<p>
-  <a href="#quick-start">Quick Start</a> ·
-  <a href="#full-64k-paired-benchmark-731-items">64k Benchmarks</a> ·
-  <a href="#consumer-gpu-performance-1x--2x-rtx-3090">RTX 3090 Speed</a> ·
-  <a href="docs/LOOPED_ADAPTER.md">Strata Loop Docs</a> ·
-  <a href="vllm_looped_qwen38/README.md">vLLM Plugin</a>
-</p>
-
-</div>
+Prepared weights, expert packs and the drafter pack: <https://huggingface.co/markldn/Qwen4-35B-A3B-Q8-Strata>
 
 ---
 
-This branch (**`feat/looped-qwen4exp`**) is a unified fork of [`Niko1221/Strata`](https://github.com/Niko1221/Strata) containing everything needed to run **Looped `Qwen3.8-Flash-Next`** locally on consumer GPUs and in production on datacenter `vLLM`:
+## Benchmarks (R9700, Qwen4-35B-A3B Q8_0)
 
-- **Consumer CUDA Engine (`engine/`):** Native `--loop-adapter` support for `Qwen3.8-Flash-Next` with zero base-weight duplication, cuBLAS prefill acceleration, isolated per-pass GDN + QSA state, 8-channel host RAM expert arena, `DFlash2` speculative decoding, and **cyclic multi-GPU `--layer-split`** inside the recurrent core.
-- **Zero-Fork Datacenter Plugin (`vllm_looped_qwen38/`):** Drop-in `vllm.general_plugins` package for `vLLM 0.34+` FP8 (`H100` / `H200`) with full continuous batching, prefix caching, and CUDA Graphs.
+Single request, short prompt, temperature 0.7, thinking off, 400-600 token answers:
 
-> Because `ckpt_final.safetensors` is a **pure `268 MB` overlay**, your base weights stay 100% frozen — quantization, abliteration (`--control-vector-scaled`), and recurrent depth all stack cleanly at runtime.
+| Setup | Decode | Prefill |
+|---|---|---|
+| llama.cpp b12977 (upstream ROCm), q8_0 KV, 2 GPUs | 17.5 tok/s | 2.1K tok/s |
+| llama.cpp b12977, f16 KV | 19.5 tok/s | - |
+| llama.cpp b12977 + DFlash2 (spec 4), code prompts | 29.7 tok/s | - |
+| **This fork**, no drafter | **~55 tok/s** | **3.1-3.3K tok/s** |
+| **This fork + DFlash2** (spec 6, `--draft-conf 0.5`) | **75-90 tok/s** (peak 112 on code) | **3.6K tok/s** up to 143K tokens, 2.3K tok/s at 837K |
+
+llama.cpp is launch-bound on this model: about 1,200 tiny kernels per token, with kernels only 21 ms of a 61 ms token.
+
+### Long context
+
+Needle-in-a-haystack ("code word hidden in a long document") passed at **33K, 143K, 172K, 576K and 837K** prompt tokens. The 837K
+request took 363 s end to end. With `--kv-resident` the K/V cache for the full 1M context (10.3 GiB at int8) lives in pinned RAM.
+
+### Concurrent slots
+
+`"parallel": N`, 262,144 tokens per slot (2.58 GiB pinned RAM + 0.65 GiB VRAM per slot). Warm cache, wall-clock combined
+throughput / sum of the per-stream decode rates, in tok/s:
+
+| Slots | slot drafters on | slot drafters off (`STRATA_BATCH_DF2=0`) |
+|---|---|---|
+| 2 | **121 / 128** | 107 / 112 |
+| 3 | 119 / 138 | 118 / 135 |
+| 4 | 118 / 134 | **131 / 155** |
+
+A batch window is 8 rows: each active slot takes one, the rest go to drafts. At four slots drafting yields 1.75x tokens per window
+but the window costs 1.95x (more distinct experts touched), so drafters only pay off at one or two slots. Cold starts are ~7% lower.
+
+### Real workload: opencode agent (4 x 256K profile)
+
+Pulled from the live server log while an opencode coding agent was driving the 4-slot profile (2026-12-04):
+
+- Prompts of **80-92K tokens**; with prefix reuse each turn re-reads only the new 3-5K tokens, in **about 2 s** (1.7-1.9K tok/s
+  on the new part).
+- Short tool calls (shell, webfetch, websearch; 20-60 tokens): typically **30-40 tok/s** per stream.
+- Long answers at ~90K context with other slots busy: **12-20 tok/s** per stream (e.g. 3,264 tokens in 171 s).
+- Expert cache hit rate **97-99%**.
 
 ---
 
-## Quick Start
+## Quick start
 
-### Option 1: Consumer GPU (`1×` or `2× RTX 3090` + RAM Offload, Strata CUDA)
+### 1. Build the engine (HIP, gfx1201)
 
-Build the CUDA `strata` binary from source (Linux / NVIDIA Ampere+ `sm_80`):
+The engine is compiled per model geometry; `q4_lite` is exactly Qwen4-35B-A3B.
 
-```bash
-git clone -b feat/looped-qwen4exp https://github.com/alesha-pro/Strata.git
-cd Strata/engine
-cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=OFF
-cmake --build build --target strata --parallel
+```sh
+cmake -S engine -B build-hip-q4lite -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=/opt/rocm \
+  -DSTRATA_ENABLE_HIP=ON -DSTRATA_ENABLE_CUDA=OFF -DCMAKE_HIP_ARCHITECTURES=gfx1201 -DGPU_TARGETS=gfx1201 \
+  -DCMAKE_HIP_COMPILER=/opt/rocm/lib/llvm/bin/clang++ -DSTRATA_AMD_COMMUNITY_TUNING=ON -DSTRATA_BUILD_INKLING=ON \
+  -DSTRATA_BUILD_INKLING2=ON -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_OWN_CPU_QUANT=ON -DSTRATA_BUILD_TESTS=OFF \
+  -DSTRATA_GEOMETRY=q4_lite
+cmake --build build-hip-q4lite --target strata -j10
 ```
 
-Download the `268 MB` Stage 2 RLVR adapter and recommended uncensored consumer pack ([`alesha-pro/Qwen3.8-Flash-Next-abliterated-GSQ-RCO-Strata-GGUF`](https://huggingface.co/alesha-pro/Qwen3.8-Flash-Next-abliterated-GSQ-RCO-Strata-GGUF)):
+### 2. Get the weights
 
-```bash
-hf download alesha-pro/Looped-Qwen3.8-Flash-Next \
-  ckpt_final.safetensors ckpt_final.json --local-dir ./looped-adapter
+Either download the prepared files from [markldn/Qwen4-35B-A3B-Q8-Strata](https://huggingface.co/markldn/Qwen4-35B-A3B-Q8-Strata),
+or build them yourself from `unsloth/Qwen4-35B-A3B-GGUF` (Q8_0 folder) and `RadixArk/Qwen4-35B-A3B-Dflash2`:
 
-hf download alesha-pro/Qwen3.8-Flash-Next-abliterated-GSQ-RCO-Strata-GGUF \
-  IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf \
-  IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf \
-  Huihui-Qwen3.8-Flash-Next-refusal-direction-r.gguf \
-  --local-dir ./flash-next-ablit
+```sh
+pip install gguf
+# Re-lay the GGUF into the tensor layout the engine reads (~3 min, 37 GB; weights copied unchanged, MTP block dropped)
+python terminal/tools/qwen4_to_flashnext_gguf.py Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf qwen4-35b-a3b-q8-flashnext-layout.gguf
+python terminal/tools/qwen4_intake.py qwen4-35b-a3b-q8-flashnext-layout.gguf     # expect: CASE B
+
+# Expert pack + profile
+python terminal/tools/iq_pack.py --gguf qwen4-35b-a3b-q8-flashnext-layout.gguf --out strata-pack-q4lite-q8 --compat-bf16
+python terminal/tools/make_profile.py --no-base --n-layer 40 --n-expert 256 --out strata-pack-q4lite-q8/expert-profile-neutral.bin
+
+# DFlash2 drafter pack (draft_vocab.bin is the one shipped for Flash-Next; same vocabulary)
+python terminal/tools/dflash2_pack.py model.safetensors config.json qwen4-35b-a3b-dflash2.q4_0.pack --q4_0
 ```
 
-Run **Uncensored + Looped (`T=2`, `48 -> 64` effective layers)** on `1× 24 GB` GPU + RAM:
+The n-gram table stays in the original second shard and is passed with `--ple-gguf`.
 
-```bash
-./build/strata \
-  --pack /path/to/packs/iq3_s \
-  --native ./flash-next-ablit/IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf \
-  --ple-gguf ./flash-next-ablit/IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf \
-  --control-vector-scaled ./flash-next-ablit/Huihui-Qwen3.8-Flash-Next-refusal-direction-r.gguf:1.0 \
-  --control-vector-layer-range 4 44 --cvec-mode project --cvec-dir per-layer \
-  --expert-profile ../terminal/data/expert-profile.bin \
-  --expert-cache auto --prefill auto --max-context 32768 --kv int8 \
-  --loop-adapter ./looped-adapter/ckpt_final.safetensors --loop-passes 2 \
-  --tokens-file prompt.txt --max-new 512
+### 3. Run
+
+Example configs (edit the paths) are in [`docs/examples/qwen4-35b-a3b/`](docs/examples/qwen4-35b-a3b/):
+
+| Config | Use |
+|---|---|
+| `single-1m-dflash2.json` | one user, 1M context, DFlash2 - fastest single stream |
+| `4-slots-256k.json` | four concurrent 256K slots - agents / several clients (add `STRATA_BATCH_DF2=0`) |
+| `single-128k-no-drafter.json` | baseline, no drafter |
+
+```sh
+cd terminal
+STRATA_HIP_WMMA=0 python -m serve.server --engine strata \
+  --config ../docs/examples/qwen4-35b-a3b/single-1m-dflash2.json --port 8080
 ```
 
-- **2 GPUs (`--gpu 0,2 --layer-split auto`):** Automatically balances the `T`-weighted recurrent core (`K=25` on two equal RTX 3090s with `T=2`) and hops across GPUs cyclically with `98.8%` VRAM expert hit rate (`+23%` decode speed vs 1 GPU).
-- **Raw speed on direct non-thinking prompts:** Pass `--loop-passes 1` at runtime for exact stock `T=1` execution.
-- Full CLI reference, `DFlash2` speculative setup, and multi-GPU notes: [`docs/LOOPED_ADAPTER.md`](docs/LOOPED_ADAPTER.md).
+The server speaks the OpenAI chat-completions API on `localhost:8080`. Run `ulimit -l unlimited` (or `LimitMEMLOCK=infinity` in a
+systemd unit) so the 20 GiB n-gram table can be locked in RAM; it is up to 6% faster in decode.
 
 ---
 
-### Option 2: Datacenter `vLLM 0.34+` FP8 (`H100` / `H200`)
+## Known issues
 
-Install the zero-fork `vLLM` plugin directly from this repository and serve `Qwen/Qwen3.8-Flash-Next-FP8`:
+- **`STRATA_HIP_WMMA=0` is required.** The matrix-core prompt-attention path (`qsa_prompt_attn.cu`) produces non-finite logits
+  (HTTP 503) for prompts over ~63 tokens at Qwen4's head layout (16 query heads over 2 K/V heads); the first NaNs appear in layer 3,
+  the first full-attention layer. Root cause not found yet; disabling the path costs no measurable speed.
+- **No perplexity / KL check yet** against a reference. Output was checked for coherence and long-context retrieval only.
+- Text only: the vision encoder is not wired up for Qwen4.
+- The in-file MTP head is dropped; DFlash2 is the only drafter.
 
-```bash
-pip install "git+https://github.com/alesha-pro/Strata.git@feat/looped-qwen4exp#subdirectory=vllm_looped_qwen38"
+## What is approximate
 
-VLLM_LOOPED_CKPT=alesha-pro/Looped-Qwen3.8-Flash-Next:ckpt_final.safetensors \
-VLLM_LOOPED_NUM_PASSES=2 \
-VLLM_LOOPED_CD_OMEGA=0.0 \
-vllm serve Qwen/Qwen3.8-Flash-Next-FP8 \
-  --hf-overrides '{"architectures": ["LoopedQwen4ExpForCausalLM"]}' \
-  --max-model-len 65536 --port 8000
-```
+- Experts, attention projections, embeddings and output head are the **original Q8_0 bytes**.
+- 303 small dense tensors (0.65 GiB: hyper-connection projections, routers, ...) are rounded Q8_0 -> BF16 by the pack builder
+  (max error 0.0078); the hyper-connection projections are re-quantized to Q8_0 at load on RDNA4.
+- K/V cache is **int8**, not fp16.
+- The DFlash2 drafter is Q4_0. It only proposes tokens; the target verifies every one, so it cannot change output, only speed.
 
-See [`vllm_looped_qwen38/README.md`](vllm_looped_qwen38/README.md) for all environment variables and `LoopedQwen3_5ForCausalLM` (`27B`) support.
+## What this fork changes
 
----
+- `engine/.../dflash2.{hpp,cu,cpp}`: the DFlash2 drafter is no longer hard-wired to Flash-Next's 32/8 heads and 2560 hidden; its
+  shape comes from the build geometry (Qwen4: hidden 2048, 16/2 heads, intermediate 6144). A K/V head with 8 query heads is
+  processed as two 4-head tile groups.
+- `terminal/tools/qwen4_to_flashnext_gguf.py`: GGUF re-layout (splits fused hc down/inject, attn qkv/gate, ssm beta/alpha tensors
+  as byte ranges).
+- `terminal/serve/server.py`: opt-in `"verbatim_draft_args": true` keeps `--draft` flags for models the drafting policy does not
+  know.
+- `terminal/tools/make_profile.py`: `--n-layer` option.
+- Full write-up: [`docs/QWEN4_35B_A3B.md`](docs/QWEN4_35B_A3B.md).
 
-## Full `64k` Paired Benchmark (`731` items)
+## Credits and licence
 
-Paired evaluation of frozen `Qwen/Qwen3.8-Flash-Next-FP8` (`Stock T=1`) vs. **`Stage 2 RLVR ckpt_final` (`Looped T=2`, `ω=0.0`)** on `vLLM 0.34.0` FP8 (`H200`), `max_tokens = 65,536`, official Qwen3.8 thinking sampling (`temperature=1.0, top_p=0.95, top_k=20`, greedy for EvalPlus Direct). All 731 raw per-item JSONL traces are published in [`alesha-pro/Looped-Qwen3.8-Flash-Next`](https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next/tree/main/eval_flash_full).
-
-| Benchmark (`n`, `64k` cap) | Stock `T=1` | **Looped `T=2` (`Stage 2 RLVR`)** | Score Delta | Token &amp; Wall-Clock Delta |
-|---|---:|---:|---:|---:|
-| **LiveCodeBench v6** (`175`) | `77.71%` (`136/175`, `26,265` tok, `30` caps, `7,504s`) | **`85.71%`** (`150/175`, `17,479` tok, `11` caps, `7,124s`) | **`+8.00 pp`** (`+18/-4`) | **`-33.5%` tok** (`-5.1%` wall!) |
-| **GPQA-Diamond** (`198`) | `91.41%` (`181/198`, `14,062` tok, `6` caps, `4,680s`) | **`91.41%`** (`181/198`, `8,818` tok, `4` caps, `4,495s`) | **`0.00 pp`** (`+5/-5`) | **`-37.3%` tok** (`-3.9%` wall!) |
-| **AIME 2025** (`30`) | `96.67%` (`29/30`, `19,059` tok, `1` cap, `1,018s`) | **`93.33%`** (`28/30`, `12,790` tok, `1` cap, `1,122s`) | `-3.34 pp` (`+0/-1`) | **`-32.9%` tok** |
-| **HumanEval+ Think** (`164`) | `82.32%` (`135/164`, `648` tok, `0` caps) | **`82.93%`** (`136/164`, `627` tok, `0` caps) | **`+0.61 pp`** (`+5/-4`) | **`-3.2%` tok** |
-| **HumanEval+ Direct** (`164`, no-think) | `84.15%` (`138/164`, `252` tok, `0` caps) | `79.88%` (`131/164`, `222` tok, `0` caps) | `-4.27 pp` (`+1/-8`) | `-12.0%` tok |
-| **Total (All 5 Suites, `731` items)** | `84.68%` (`619/731`, `37` caps, `13,456s`) | **`85.64%`** (`626/731`, `16` caps, `13,175s`) | **`+0.96 pp`** (`+29/-22`) | **`-34.2%` tok** (`-2.1%` wall!) |
-
----
-
-## Consumer GPU Performance (`1×` &amp; `2× RTX 3090`)
-
-Measured on `Qwen3.8-Flash-Next` Unsloth `UD-IQ4_XS` (`125B-A6B` MoE + `51.2B` PLE N-gram) with 8-channel host RAM expert arena, `--expert-cache auto`, `--kv int8`, and stock `DFlash2` (`--spec 4 --draft-conf 0.5`), `512` generated tokens (`greedy`):
-
-| Hardware &amp; Mode | Prompt | Prefill | Decode | `DFlash2` Accept | VRAM Hit Rate |
-|---|---:|---:|---:|---:|---:|
-| **1× RTX 3090 (24 GB)** — Stock `T=1` (48 layers) | `4.4K` tok | `1,743 tok/s` | `132.6 tok/s` | `88.0%` | — |
-| **1× RTX 3090 (24 GB)** — **Looped `T=2`** (64 layers) | `4.4K` tok | **`1,205 tok/s`** | **`90.5–92.1 tok/s`** | **`88.5–91.1%`** | — |
-| **2× RTX 3090 (`--layer-split auto`, `K=24`)** — Stock `T=1` | `17.3K` tok | `3,390–3,508 tok/s` | `171.5–193.4 tok/s` | `83.7%` | `98.2%` |
-| **2× RTX 3090 (Cyclic `--layer-split auto`, `K=25`)** — **Looped `T=2`** | `17.3K` tok | **`2,128–2,149 tok/s`** | **`98–100 tok/s`** (`+23%` vs 1 GPU) | — | **`98.8%`** |
-| **2× RTX 3090 (Cyclic `--layer-split 24`, balanced 32/32)** — **Looped `T=2`** | `17.3K` tok | **`2,077–2,149 tok/s`** | **`98–101 tok/s`** (`+23%` vs 1 GPU) | — | — |
-
----
-
-## Architecture Summary
-
-- **Recurrent Core:** Core layers `[16..31]` execute `T = 2` (or `T = 3+`) passes wrapped by a 4-stream `HCWorkspaceEntry`, per-step `HCCrossPassMixer`, pre-folded per-pass core LoRAs (GDN `qkv/z/a/b/out`, QSA `q/k/v/o`, MoE router `gate`, shared expert `gate/up/down`), and coda LoRAs on layers `[32..39]`.
-- **Stage 1A + 1B:** `1,200` steps (`600` @ `2k` + `600` @ `4k`) distilled on `Youssofal/Qwen3.8-Flash-Next-MTPLX-Optimized-Speed` + `Jackrong/Qwen3.8-Flash-Next-Distill` with KL + stop-guard (`λ_stop = 0.50`) + `DFlash2` alignment (`λ_dflash = 0.02`).
-- **Stage 2 RLVR:** `200` steps of on-policy GSPO RLVR over verified `T=2 / T=3` rollouts.
-
-## Repository Map
-
-- [`docs/LOOPED_ADAPTER.md`](docs/LOOPED_ADAPTER.md) — full `--loop-adapter` flags, cyclic multi-GPU `--layer-split` architecture & benchmark notes
-- [`vllm_looped_qwen38/`](vllm_looped_qwen38/README.md) — zero-fork `vLLM` plugin for `LoopedQwen4ExpForCausalLM` and `LoopedQwen3_5ForCausalLM`
-- [`engine/`](engine/) — Strata C++20/CUDA engine (`0.1.71` base + looped adapter & cyclic split)
-- Upstream Strata documentation: [`docs/MODELS.md`](docs/MODELS.md) · [`docs/SOURCE_INSTALL.md`](docs/SOURCE_INSTALL.md) · [`AGENTS.md`](AGENTS.md)
-
-## Credits & License
-
-- **Engine Base:** Built on [`Niko1221/Strata`](https://github.com/Niko1221/Strata) ([MIT](LICENSE)).
-- **Recurrent Core Architecture:** Inspired by and adapted from [`@jasontitus`](https://github.com/jasontitus)'s [`loopedqwen`](https://github.com/jasontitus/loopedqwen) (MIT).
-- **Compute Sponsor:** **[Vast.ai](https://vast.ai)** for the `$500` H200 compute grant covering Stage 1, Stage 2 RLVR, and full `64k` paired evaluation.
+Built on [Strata](https://github.com/Niko1221/Strata) by Niko1221 and contributors and the
+[alesha-pro](https://github.com/alesha-pro/Strata) fork, MIT (see [`LICENSE`](LICENSE)). Model: Qwen4-35B-A3B by the Qwen team
+(Apache-2.0). GGUF quantization: unsloth. Drafter: `RadixArk/Qwen4-35B-A3B-Dflash2`, whose repository declares no licence; the
+Q4_0 pack on Hugging Face is a conversion of it, so treat its terms as undetermined.
